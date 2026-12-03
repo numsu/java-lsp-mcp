@@ -63,6 +63,8 @@ For VS Code, create `.vscode/mcp.json` in your Java project:
 
 Replace both paths with your own absolute paths. On Windows, set `command` to the extracted `bin/java-lsp-mcp.cmd` launcher; forward slashes work in the JSON paths.
 
+For a per-user Copilot setup in VS Code, save the server in `~/.copilot/mcp-config.json` using the `mcpServers` top-level key. See the [VS Code MCP configuration reference](https://code.visualstudio.com/docs/agents/reference/mcp-configuration#_configuration-file) for the portable format.
+
 For other clients, add a local MCP server using the same command and arguments. From the extracted directory, you can print those settings with:
 
 ```sh
