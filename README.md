@@ -120,6 +120,8 @@ Start with `doctor` to check the workspace, Node.js, JDK, and bundled language s
 
 If dependencies or test sources are missing, check that the project is trusted and that its Maven or Gradle setup works locally. After changing a build file, ask the agent to refresh project configuration with `java_update_projects`.
 
+For trusted online workspaces, project refresh, compilation, and test compilation retry reported Maven HTTP 401 or 403 errors once with a fresh JDT process and forced Maven dependency resolution. The retry bypasses failed-transfer cache entries within the request timeout. JDT receives environment variables referenced by `${env.NAME}` in the user's `~/.m2/settings.xml`, subject to launcher restrictions. On Windows, the retry rereads persisted user and system values for those variables. On other platforms, it rereads the MCP process environment. Changes made only in another shell require restarting the MCP server from an environment that includes them.
+
 If the project index appears stale, stop the server, clear the workspace cache, and restart it:
 
 ```sh

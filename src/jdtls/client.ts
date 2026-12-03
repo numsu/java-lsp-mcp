@@ -24,7 +24,8 @@ export class LspClient {
   private semanticReady = false;
   private semanticProbe: Promise<void> | undefined;
   private readonly progress = new Map<string, string>();
-  constructor(private connection: MessageConnection | undefined, private readonly config: Config, private readonly logger: Logger) {}
+  private mavenForceUpdate = false;
+  constructor(private connection: MessageConnection | undefined, private readonly config: Config, private readonly logger: Logger, private readonly restartForMavenAuthentication?: (deadline: number) => Promise<void>) {}
   attach(connection: MessageConnection): void { this.sessionGeneration++; this.connection = connection; this.opened.clear(); this.diagnostics.clear(); this.serviceReady = false; this.serviceReadyAt = 0; this.semanticReady = false; this.semanticProbe = undefined; this.progress.clear(); this.state = "starting"; this.registerHandlers(); }
   private registerHandlers(): void {
     const c = this.requireConnection();
@@ -68,6 +69,7 @@ export class LspClient {
       jdt: { ls: { javac: { enabled: "off" } } }, completion: { engine: "ecj" },
       symbols: { includeSourceMethodDeclarations: true },
       autobuild: { enabled: false }, configuration: { updateBuildConfiguration: this.config.trustWorkspace ? "automatic" : "disabled", ...(this.config.projectJdk && { runtimes: [{ name: jdkExecutionEnvironment(this.config.projectJdk), path: this.config.projectJdk, default: true }] }) },
+      maven: { updateSnapshots: this.mavenForceUpdate },
       import: { exclusions: jdtImportExclusions(this.config.workspace, this.config.excludedProjects ?? []), maven: { enabled: this.config.trustWorkspace, offline: { enabled: this.config.offline } }, gradle: { enabled: this.config.trustWorkspace, offline: { enabled: this.config.offline }, wrapper: { enabled: this.config.trustWorkspace } }, generatesMetadataFilesAtProjectRoot: false },
     } };
   }
@@ -138,13 +140,31 @@ export class LspClient {
   rename(uri: string, position: object, newName: string, timeout: number): Promise<WorkspaceEdit> { return this.request("textDocument/rename", { textDocument: { uri }, position, newName }, timeout); }
   format(uri: string, range: object | undefined, timeout: number): Promise<TextEdit[]> { return this.request(range ? "textDocument/rangeFormatting" : "textDocument/formatting", { textDocument: { uri }, ...(range && { range }), options: { tabSize: 4, insertSpaces: true } }, timeout); }
   isTestFile(uri: string, timeout: number): Promise<boolean> { return this.request("workspace/executeCommand", { command: "java.project.isTestFile", arguments: [uri] }, timeout); }
-  updateProjectConfiguration(uri: string, timeout: number): Promise<void> { return this.request("workspace/executeCommand", { command: "java.projectConfiguration.update", arguments: [uri] }, timeout); }
+  async updateProjectConfiguration(uri: string, timeout: number): Promise<void> {
+    if (timeout <= 0) throw new Error("JDT project update deadline expired");
+    await this.requireConnection().sendNotification("java/projectConfigurationUpdate", { uri });
+  }
+  async retryMavenAuthentication<T>(uris: string[], deadline: number, retry: (diagnosticEpoch: number) => Promise<T>): Promise<T | undefined> {
+    if (!this.restartForMavenAuthentication || !uris.length || Date.now() >= deadline) return undefined;
+    this.mavenForceUpdate = true;
+    try {
+      await this.restartForMavenAuthentication(deadline);
+      if (!await this.waitReady(Math.max(1, deadline - Date.now()))) throw new Error("JDT LS did not become ready for Maven authentication retry");
+      const diagnosticEpoch = this.diagnostics.currentEpoch();
+      for (const uri of uris) await this.updateProjectConfiguration(uri, Math.max(1, deadline - Date.now()));
+      return await retry(diagnosticEpoch);
+    } finally {
+      this.mavenForceUpdate = false;
+      try { await this.connection?.sendNotification("workspace/didChangeConfiguration", { settings: this.settings() }); }
+      catch { /* the restarted server has disconnected */ }
+    }
+  }
   importProjects(timeout: number): Promise<void> { return this.request("workspace/executeCommand", { command: "java.project.import", arguments: [] }, timeout); }
   testClasspaths(uri: string, timeout: number): Promise<{ projectRoot?: string; classpaths?: string[]; modulepaths?: string[] }> { return this.request("workspace/executeCommand", { command: "java.project.getClasspaths", arguments: [uri, JSON.stringify({ scope: "test" })] }, timeout); }
   build(clean: boolean, timeout: number): Promise<number> { return this.request("java/buildWorkspace", clean, timeout); }
   projects(timeout: number): Promise<string[]> { return this.request("workspace/executeCommand", { command: "java.project.getAll", arguments: [] }, timeout); }
   buildProjects(uris: string[], clean: boolean, timeout: number): Promise<number> { return this.request("java/buildProjects", { identifiers: uris.map(uri => ({ uri })), isFullBuild: clean }, timeout); }
-  async shutdown(): Promise<void> { if (!this.connection) return; try { await this.request("shutdown", null, 5_000); this.connection.sendNotification("exit"); } catch { /* child exit */ } finally { this.connection.dispose(); this.connection = undefined; } }
+  async shutdown(timeout = 5_000): Promise<void> { if (!this.connection) return; const connection = this.connection; try { await this.request("shutdown", null, timeout); connection.sendNotification("exit"); } catch { /* child exit */ } finally { connection.dispose(); if (this.connection === connection) this.connection = undefined; } }
   private request<T = unknown>(method: string, params: unknown, timeout: number): Promise<T> {
     const c = this.requireConnection();
     const pending = c.sendRequest(method, params) as Promise<T>;

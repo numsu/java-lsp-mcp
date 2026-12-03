@@ -41,6 +41,25 @@ test("workspace configuration responses return the requested section", () => {
   assert.equal(result[0].autobuild.enabled, false); assert.equal(result[0].java, undefined); assert.equal(result[1].updateBuildConfiguration, "disabled"); assert.equal(result[2], undefined); assert.equal(result[3].java.autobuild.enabled, false);
 });
 
+test("Maven authentication recovery enables forced resolution across restart and project update", async () => {
+  const requests: Array<{ method: string; params: unknown }> = [];
+  const notifications: Array<{ method: string; params: unknown }> = [];
+  const pom = pathToFileURL(resolve(config.workspace, "pom.xml")).href;
+  const client = new LspClient(undefined, { ...config, offline: false, trustWorkspace: true }, new Logger("error"), async () => {
+    client.attach(connection(requests, notifications));
+    await client.initialize(pathToFileURL(config.workspace).href, 1, 1000);
+  });
+  client.waitReady = async () => true;
+
+  const result = await client.retryMavenAuthentication([pom], Date.now() + 1000, async () => {
+    assert.deepEqual(notifications.at(-1), { method: "java/projectConfigurationUpdate", params: { uri: pom } });
+    return "retried";
+  });
+  assert.equal(result, "retried");
+  assert.equal((requests[0]?.params as any).initializationOptions.settings.java.maven.updateSnapshots, true);
+  assert.equal((notifications.at(-1)?.params as any).settings.java.maven.updateSnapshots, false);
+});
+
 test("project JDK settings use JDT's versioned execution-environment name", async () => {
   const jdk = await mkdtemp(join(tmpdir(), "java-lsp-mcp-jdk-"));
   try {

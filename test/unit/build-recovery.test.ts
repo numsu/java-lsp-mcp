@@ -17,15 +17,63 @@ const typeError: Diagnostic = { ...syntax, code: 16777218, message: "Missing can
 const paths = { root: "/workspace", resolve: () => "C:/workspace/src/T.java", fromUri: () => ({ path: snapshot.path, origin: "workspace", editable: true }) } as unknown as WorkspacePaths;
 const sync = { indexGeneration: 1, verify: async () => snapshot, flush: async () => {}, snapshots: { get: () => snapshot, getByUri: (uri: string) => uri === snapshot.uri ? snapshot : undefined, all: () => [snapshot] } } as unknown as WorkspaceSynchronizer;
 const config = { workspace: "/workspace", offline: true, trustWorkspace: true, maxHeap: "1g", resultMode: "structured", logLevel: "error", timeoutMs: 1000, resultBudget: 12_000 } as const;
-function fixture(build: (clean: boolean, timeout: number, store: DiagnosticStore) => Promise<number>, extra: Record<string, unknown> = {}) {
+function fixture(build: (clean: boolean, timeout: number, store: DiagnosticStore) => Promise<number>, extra: Record<string, unknown> = {}, offline = true) {
   const diagnostics = new DiagnosticStore();
   const calls: Array<{ clean: boolean; timeout: number }> = [];
   const client = { state: "ready", waitReady: async () => true, isTestFile: async () => true, testClasspaths: async () => ({}), diagnostics,
     build: async (clean: boolean, timeout: number) => { calls.push({ clean, timeout }); return build(clean, timeout, diagnostics); }, ...extra } as unknown as LspClient;
-  return { service: new JavaService(config, paths, sync, client), diagnostics, calls, client };
+  return { service: new JavaService({ ...config, offline }, paths, sync, client), diagnostics, calls, client };
 }
 const compile = (kind: "incremental" | "clean" = "incremental") => inputs.java_compile.parse({ kind });
 const runTests = () => inputs.java_run_tests.parse({ tests: [{ path: snapshot.path }] });
+
+const pomUri = "file:///workspace/pom.xml";
+function transferError(status: number): Diagnostic {
+  return { ...typeError, message: `Artifact failed to transfer from a remote repository during a previous attempt. Original error: Could not transfer artifact: status code: ${status}` };
+}
+
+test("compile retries Maven 401 after environment reload even for an explicit clean build", async () => {
+  let reloaded = false;
+  const f = fixture(async (_clean, _timeout, store) => {
+    store.publish(pomUri, reloaded ? [] : [transferError(401)]);
+    return reloaded ? 1 : 2;
+  }, { retryMavenAuthentication: async (uris: string[], _deadline: number, retry: () => Promise<object>) => {
+    assert.deepEqual(uris, [pomUri]);
+    reloaded = true;
+    return retry();
+  } }, false);
+
+  const result = outputs.java_compile.parse(await f.service.compile(compile("clean")));
+  assert.equal(result.success, true);
+  assert.deepEqual(result.buildAttempts.map(attempt => attempt.kind), ["clean", "clean"]);
+});
+
+test("test compilation retries Maven 403 once after the ordinary clean fallback", async () => {
+  let reloads = 0;
+  const f = fixture(async (clean, _timeout, store) => {
+    store.publish(pomUri, [clean ? transferError(403) : typeError]);
+    return 2;
+  }, { retryMavenAuthentication: async (_uris: string[], _deadline: number, retry: () => Promise<object>) => {
+    reloads++;
+    return retry();
+  } }, false);
+
+  const result = outputs.java_run_tests.parse(await f.service.runTests(runTests()));
+  assert.equal(result.status, "compile-failed");
+  assert.equal(reloads, 1);
+  assert.deepEqual(f.calls.map(call => call.clean), [false, true, true]);
+});
+
+test("Maven authentication recovery skips offline builds and unrelated transfer errors", async () => {
+  for (const [status, offline] of [[401, true], [404, false], [500, false]] as const) {
+    const f = fixture(async (_clean, _timeout, store) => {
+      store.publish(pomUri, [transferError(status)]);
+      return 2;
+    }, { retryMavenAuthentication: () => assert.fail("unexpected credential reload") }, offline);
+    await f.service.compile(compile("clean"));
+    assert.equal(f.calls.length, 1);
+  }
+});
 
 test("syntax classification uses ECJ category codes including diagnostic data, never text", () => {
   assert.equal(isSyntaxError(syntax), true);

@@ -42,6 +42,10 @@ interface AnalysisResult { items: object[]; complete: boolean; message?: string 
 type BuildStatus = "failed" | "succeeded" | "with-errors" | "cancelled" | "unknown";
 interface BuildAttempt { kind: "incremental" | "clean"; buildStatus: BuildStatus }
 interface BuildOutcome { status: number; excludedRoots: string[]; builtRoots?: string[]; attempts: BuildAttempt[] }
+function isMavenAuthenticationFailure(diagnostic: Diagnostic): boolean {
+  return diagnostic.severity === 1 && /(?:could not transfer|failed to transfer|org\.eclipse\.aether\.transfer\.)/iu.test(diagnostic.message)
+    && /\b(?:status(?: code)?\s*[:=]?\s*(?:401|403)\b|(?:401\s+Unauthorized|403\s+Forbidden)\b)/iu.test(diagnostic.message);
+}
 interface CompilationResult { attempts: BuildAttempt[]; status: "failed" | "succeeded" | "with-errors" | "cancelled" | "unknown"; durationMs: number; complete: boolean; success: boolean; diagnosticsComplete: boolean; entries: Array<{ uri: string; diagnostic: Diagnostic }>; message?: string | undefined; buildFailures?: string[] | undefined }
 interface HierarchyInput { depth: number; limit: number; includeTotal: boolean; cursor?: string | undefined }
 interface HierarchyStep { item: HierarchyItem; reverse?: boolean; relation?: string }
@@ -268,9 +272,13 @@ export class JavaService {
   }
   async updateProjects(input: { paths?: string[] | undefined; all: boolean; force: boolean; timeoutMs: number }, signal?: AbortSignal): Promise<object> {
     if (!this.config.trustWorkspace) throw new JavaLspMcpError("UNTRUSTED_WORKSPACE", "Updating project configuration executes workspace build logic", { hint: "Review the project, then restart java-lsp-mcp with --trust-workspace" });
+    const deadline = operationalDeadline(input.timeoutMs);
+    return this.enqueueBuild(() => this.updateProjectsWithinDeadline(input, deadline, signal));
+  }
+  private async updateProjectsWithinDeadline(input: { paths?: string[] | undefined; all: boolean; force: boolean }, deadline: number, signal?: AbortSignal): Promise<object> {
     if (signal?.aborted) throw signal.reason ?? new Error("Request cancelled");
     const started = Date.now();
-    const deadline = operationalDeadline(input.timeoutMs);
+    const epoch = this.client.diagnostics?.currentEpoch() ?? 0;
     if (input.force) {
       await this.client.importProjects(remaining(deadline));
       if (signal?.aborted) throw signal.reason ?? new Error("Request cancelled");
@@ -289,7 +297,7 @@ export class JavaService {
         if (seen.has(relativePath)) continue; seen.add(relativePath);
         listed.push({ path: relativePath, updated: true });
       }
-      const ready = await this.client.waitReady(remaining(deadline)).catch(() => false);
+      const ready = await this.waitForUpdatedProjects(listed, epoch, deadline, signal);
       return { projects: listed, durationMs: Date.now() - started, ready, ...(!ready && { message: "JDT is still importing; observe readiness with java_status {\"waitForReady\":true}" }) };
     }
     const targets = await this.resolveUpdateTargets(input.paths, input.all);
@@ -303,8 +311,32 @@ export class JavaService {
     }
     if (!results.length) return { projects: results, durationMs: Date.now() - started, ready: this.client.ready, message: "No Maven or Gradle build descriptors found in the workspace" };
     if (results.some(result => result.updated)) this.sync.indexGeneration++;
-    const ready = results.some(result => result.updated) ? await this.client.waitReady(remaining(deadline)).catch(() => false) : this.client.ready;
+    const ready = results.some(result => result.updated) ? await this.waitForUpdatedProjects(results, epoch, deadline, signal) : this.client.ready;
     return compact({ projects: results, durationMs: Date.now() - started, ready, ...(!ready && { message: "JDT is still importing; observe readiness with java_status {\"waitForReady\":true}" }) });
+  }
+  private async waitForUpdatedProjects(projects: Array<{ path: string; updated: boolean; message?: string }>, epoch: number, deadline: number, signal?: AbortSignal): Promise<boolean> {
+    const store = this.client.diagnostics;
+    const ready = await this.client.waitReady(remaining(deadline)).catch(() => false);
+    if (!ready || this.config.offline || !store || !this.client.retryMavenAuthentication) return ready;
+    const poms = new Map(projects.filter(project => project.updated && basename(project.path) === "pom.xml").map(project => [foldPath(resolve(this.paths.root, project.path)), project]));
+    if (!poms.size) return ready;
+    const failed = () => store.all().flatMap(set => {
+      if (!set.uri.startsWith("file:") || !set.diagnostics.some(isMavenAuthenticationFailure)) return [];
+      const project = poms.get(foldPath(fileURLToPath(set.uri)));
+      return project ? [{ uri: set.uri, project }] : [];
+    });
+    if (!failed().length && Date.now() < deadline) await store.settleAfter(epoch, Math.min(1_000, remaining(deadline)), 100, signal);
+    const failures = failed();
+    if (!failures.length || Date.now() >= deadline) return ready;
+    signal?.throwIfAborted();
+    return await this.client.retryMavenAuthentication(failures.map(failure => failure.uri), deadline, async retryEpoch => {
+      await store.settleAfter(retryEpoch, Math.min(5_000, remaining(deadline)), 100, signal);
+      for (const { project } of failed()) {
+        project.updated = false;
+        project.message = "Maven repository authentication failed after reloading the environment and retrying";
+      }
+      return this.client.waitReady(remaining(deadline));
+    }) ?? ready;
   }
   private async resolveUpdateTargets(paths: string[] | undefined, all: boolean): Promise<Array<{ path: string; uri: string; excluded: boolean; missing: boolean }>> {
     const configuredExclusions = this.excludedProjectRoots();
@@ -687,7 +719,20 @@ export class JavaService {
       if (build.status === 0) await this.settleDiagnostics(build.status, epoch, deadline);
       return { ...build, attempts };
     };
+    let authenticationRetried = false;
+    const retryAuthentication = async (build: BuildOutcome, isClean: boolean): Promise<BuildOutcome | undefined> => {
+      if (authenticationRetried || this.config.offline || !this.config.trustWorkspace || ![0, 2].includes(build.status) || Date.now() >= deadline) return undefined;
+      const uris = [...new Set(this.buildDiagnosticEntries(build).filter(({ uri, diagnostic }) => /\/pom\.xml$/iu.test(uri) && isMavenAuthenticationFailure(diagnostic)).map(({ uri }) => uri))];
+      if (!uris.length) return undefined;
+      authenticationRetried = true;
+      return this.client.retryMavenAuthentication?.(uris, deadline, () => {
+        this.sync.indexGeneration++;
+        return attempt(isClean);
+      });
+    };
     const build = await attempt(clean);
+    const recovered = await retryAuthentication(build, true);
+    if (recovered) return recovered;
     if (clean || ![0, 2].includes(build.status) || Date.now() >= deadline) return build;
     const hasSyntaxErrors = this.buildDiagnosticEntries(build).some(({ uri, diagnostic }) => {
       const snapshot = this.sync.snapshots.getByUri?.(uri);
@@ -695,7 +740,9 @@ export class JavaService {
       if (snapshot && set && (set.version !== undefined ? set.version < snapshot.version : set.receivedAt < (snapshot.syncedAt ?? snapshot.mtimeMs))) return false;
       return isSyntaxError(diagnostic);
     });
-    return hasSyntaxErrors ? build : attempt(true);
+    if (hasSyntaxErrors) return build;
+    const cleanBuild = await attempt(true);
+    return await retryAuthentication(cleanBuild, true) ?? cleanBuild;
   }
   private async configuredBuild(clean: boolean, timeoutMs: number, requiredUris: string[] = [], projectOnly = false): Promise<{ status: number; excludedRoots: string[]; builtRoots?: string[] }> {
     const selectors = [...new Set((this.config.excludedProjects ?? []).map(normalizeProjectSelector).filter(Boolean))];

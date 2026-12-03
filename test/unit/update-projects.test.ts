@@ -4,6 +4,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { LspClient } from "../../src/jdtls/client.js";
+import { DiagnosticStore } from "../../src/jdtls/diagnostics.js";
 import { JavaService } from "../../src/mcp/service.js";
 import type { WorkspaceSynchronizer } from "../../src/workspace/watcher.js";
 import { WorkspacePaths } from "../../src/workspace/paths.js";
@@ -66,6 +67,33 @@ test("force runs a full workspace reimport and lists imported projects", async (
   assert.deepEqual(result.projects, [{ path: "a/pom.xml", updated: true }, { path: "b/build.gradle", updated: true }]);
   assert.equal(result.ready, true);
   assert.equal(sync.indexGeneration, 2);
+});
+
+test("force refresh retries a cached Maven 401 and reports a persistent denial on its project", async () => {
+  const paths = fixture();
+  const pomUri = pathToFileURL(paths.resolve("a/pom.xml")).href;
+  const diagnostics = new DiagnosticStore();
+  const position = { line: 0, character: 0 };
+  const publishDenial = (status: number) => diagnostics.publish(pomUri, [{ range: { start: position, end: position }, severity: 1, message: `Artifact failed to transfer. Original error: status code: ${status}` }]);
+  let retries = 0;
+  const { service: update } = service(paths, {
+    diagnostics, waitReady: async () => true,
+    importProjects: async () => publishDenial(401),
+    projects: async () => [pathToFileURL(paths.resolve("a")).href, pathToFileURL(paths.resolve("b")).href],
+    retryMavenAuthentication: async (uris: string[], _deadline: number, retry: (epoch: number) => Promise<boolean>) => {
+      retries++;
+      assert.deepEqual(uris, [pomUri]);
+      const epoch = diagnostics.currentEpoch();
+      publishDenial(403);
+      return retry(epoch);
+    },
+  }, { offline: false });
+
+  const result = await update.updateProjects({ all: false, force: true, timeoutMs: 1000 }) as { projects: Array<{ path: string; updated: boolean; message?: string }>; ready: boolean };
+  assert.equal(retries, 1);
+  assert.equal(result.ready, true);
+  assert.match(result.projects[0]?.message ?? "", /authentication failed after reloading/u);
+  assert.deepEqual(result.projects.map(({ path, updated }) => ({ path, updated })), [{ path: "a/pom.xml", updated: false }, { path: "b/build.gradle", updated: true }]);
 });
 
 test("missing paths are reported per project without failing the batch", async () => {

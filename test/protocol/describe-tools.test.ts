@@ -44,6 +44,8 @@ test("describe-tools prints complete formatted schemas without a workspace", () 
   const compileSchema = compile.outputSchema as { required: string[]; properties: Record<string, unknown> };
   assert.ok(compileSchema.required.includes("buildAttempts"));
   assert.match(String(compile.description), /retry clean once unless current diagnostics confirm syntax errors/u);
+  assert.equal((compileSchema.properties.buildAttempts as { maxItems: number }).maxItems, 3);
+  assert.match(String(compile.description), /Maven 401\/403 reloads credentials/u);
   const runTests = described.tools.find(tool => tool.name === "java_run_tests")!;
   const testInput = runTests.inputSchema as { required: string[]; properties: Record<string, unknown> };
   assert.ok(testInput.required.includes("tests"));
